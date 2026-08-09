@@ -639,11 +639,11 @@ $(document).ready(function () {
     // 根据URL参数判断AI服务器地址
     const serverParam = urlParams.get('aiServer');
     if (serverParam === 'http://172.16.8.150' || window.location.host == '127.0.0.1:3071') {
-        window.aiServer = 'http://172.16.8.150';
+        window.aiServer = 'http://127.0.0.1:3072';
     } else {
-        window.aiServer = 'https://editor.huimei.com';
+        window.aiServer = 'http://127.0.0.1:3072';
     }
-    window.aiServer = 'https://editor.huimei.com';
+    window.aiServer = 'http://127.0.0.1:3072';
     console.log('AI Server:', window.aiServer);
 
     // 绑定按钮事件
@@ -2961,7 +2961,7 @@ $(document).ready(function () {
     $('.quick-link-hmAiAuth').on('click', function () {
         const params = {
             aiServer: window.aiServer,
-            authToken: localStorage.getItem('HMAccessToken') || '',
+            authToken: localStorage.getItem('HMAccessToken') || 'local-mock-token',
             userGuid: 'P2813DG68623',
             userName: '张*三',
             doctorGuid: 'privateTesting',
