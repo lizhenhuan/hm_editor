@@ -15,6 +15,11 @@ var express = require('express');
 var cors = require('cors');
 var axios = require('axios');
 var qcRules = require('./qc-rules');
+var loopQc = require('./loop-qc');
+
+// Loop 工作流质控开关：LOOP_QC_ENABLED=1 时质控请求改经 Loop 平台工作流执行，
+// 失败/超时自动回退本地规则，保证前端体验不中断。
+var LOOP_QC_ENABLED = process.env.LOOP_QC_ENABLED === '1';
 
 var app = express();
 
@@ -54,39 +59,65 @@ app.post('/cdss/api/outer/wagon/emr/problems', function(req, res) {
         });
     }
 
-    try {
-        var result = qcRules.runQcRules(maysonBean);
-        var problemCount = result.progerssProblemList.reduce(function(sum, p) {
-            return sum + p.problemList.length;
-        }, 0);
-        console.log('[QC] Found ' + problemCount + ' problems across ' +
-            result.progerssProblemList.length + ' records');
+    function respondLocalQc() {
+        try {
+            var result = qcRules.runQcRules(maysonBean);
+            var problemCount = result.progerssProblemList.reduce(function(sum, p) {
+                return sum + p.problemList.length;
+            }, 0);
+            console.log('[QC] Found ' + problemCount + ' problems across ' +
+                result.progerssProblemList.length + ' records');
 
-        // Debug: log each problem's source codes
-        result.progerssProblemList.forEach(function(prog) {
-            prog.problemList.forEach(function(p) {
-                var src = p.sources[0] || {};
-                console.log('[QC]   Problem: ' + p.name + ' type=' + p.type +
-                    ' attrCode=' + src.emrAttributeCode +
-                    ' surroundingText="' + (src.surroundingText || '').substring(0, 50) + '"');
+            // Debug: log each problem's source codes
+            result.progerssProblemList.forEach(function(prog) {
+                prog.problemList.forEach(function(p) {
+                    var src = p.sources[0] || {};
+                    console.log('[QC]   Problem: ' + p.name + ' type=' + p.type +
+                        ' attrCode=' + src.emrAttributeCode +
+                        ' surroundingText="' + (src.surroundingText || '').substring(0, 50) + '"');
+                });
             });
-        });
 
-        res.json({
-            code: 200,
-            body: result
-        });
-    } catch(e) {
-        console.error('[QC] Error running QC rules:', e.message);
-        res.json({
-            code: 200,
-            body: {
-                progerssProblemList: [],
-                messageList: [],
-                patientInfo: {}
-            }
-        });
+            res.json({
+                code: 200,
+                body: result
+            });
+        } catch(e) {
+            console.error('[QC] Error running QC rules:', e.message);
+            res.json({
+                code: 200,
+                body: {
+                    progerssProblemList: [],
+                    messageList: [],
+                    patientInfo: {}
+                }
+            });
+        }
     }
+
+    if (LOOP_QC_ENABLED) {
+        console.log('[QC] LOOP_QC_ENABLED=1, dispatching to Loop workflow');
+        loopQc.runLoopQc(maysonBean)
+            .then(function(result) {
+                var problemCount = result.progerssProblemList.reduce(function(sum, p) {
+                    return sum + (p.problemList || []).length;
+                }, 0);
+                console.log('[QC] Loop workflow returned ' + problemCount + ' problems across ' +
+                    result.progerssProblemList.length + ' records');
+                res.json({
+                    code: 200,
+                    body: result
+                });
+            })
+            .catch(function(err) {
+                console.warn('[QC] Loop workflow failed (' + (err.code || 'error') + '): ' +
+                    err.message + ' — falling back to local rules');
+                respondLocalQc();
+            });
+        return;
+    }
+
+    respondLocalQc();
 });
 
 // ============================================================
