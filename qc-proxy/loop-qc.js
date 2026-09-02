@@ -21,7 +21,6 @@ var path = require('path');
 var crypto = require('crypto');
 
 var CFG = {
-    baseURL: process.env.LOOP_EXEC_BASE_URL || '',
     planId: process.env.LOOP_QC_PLAN_ID || 'pln_gnu1quisjrvezz',
     planVersionId: process.env.LOOP_QC_PLAN_VERSION_ID || 'plv_2fj00062fwg9bf',
     channelId: process.env.LOOP_QC_CHANNEL_ID || 'chn_phhts3g2287y8u',
@@ -31,32 +30,79 @@ var CFG = {
 
 var WORK_DIR = path.join(os.tmpdir(), 'loop-qc');
 
+var LOOP_RUN_DIR = path.join(os.homedir(), '.loop', 'run');
+
+// daemon 重启会同时轮换端口（daemon.json.baseURL）和 exec credential 目录
+// （exec-credential-<n>/token）。两者都动态发现，环境变量只作显式覆盖，
+// 避免 daemon 重启后代理指向失效端口/文件而静默回退本地规则。
+function discoverTokenFile() {
+    try {
+        var entries = fs.readdirSync(LOOP_RUN_DIR).filter(function (name) {
+            return name.indexOf('exec-credential-') === 0;
+        });
+        var best = null;
+        var bestMtime = 0;
+        entries.forEach(function (name) {
+            var file = path.join(LOOP_RUN_DIR, name, 'token');
+            try {
+                var mtime = fs.statSync(file).mtimeMs;
+                if (mtime > bestMtime) { bestMtime = mtime; best = file; }
+            } catch (e) {}
+        });
+        return best;
+    } catch (e) {
+        return null;
+    }
+}
+
 // token 每次请求重读：daemon 会话重启会轮换 exec credential 文件内容，
 // 启动时缓存 token 会导致 run start 静默 401 回退本地规则。
 function execToken() {
     if (process.env.LOOP_EXEC_TOKEN) return process.env.LOOP_EXEC_TOKEN;
-    if (process.env.LOOP_EXEC_TOKEN_FILE) {
+    var candidates = [];
+    if (process.env.LOOP_EXEC_TOKEN_FILE) candidates.push(process.env.LOOP_EXEC_TOKEN_FILE);
+    var discovered = discoverTokenFile();
+    if (discovered) candidates.push(discovered);
+    for (var i = 0; i < candidates.length; i++) {
         try {
-            return fs.readFileSync(process.env.LOOP_EXEC_TOKEN_FILE, 'utf8').trim();
-        } catch (e) {
-            return '';
-        }
+            var token = fs.readFileSync(candidates[i], 'utf8').trim();
+            if (token) return token;
+        } catch (e) {}
     }
     return '';
 }
 
+// exec API 基址：优先环境变量；否则从 daemon.json 读当前端口拼出完整 URL。
+// env 里只写后缀（servers/<srv>/agents/<agt>）也能自动拼上当前 daemon 端口。
+function execBaseURL() {
+    if (process.env.LOOP_EXEC_BASE_URL && /^http/.test(process.env.LOOP_EXEC_BASE_URL)) {
+        return process.env.LOOP_EXEC_BASE_URL;
+    }
+    try {
+        var daemon = JSON.parse(fs.readFileSync(path.join(LOOP_RUN_DIR, 'daemon.json'), 'utf8'));
+        var suffix = process.env.LOOP_EXEC_BASE_URL || '/api/internal/exec/servers/chn_3HTXbd2za5cK/agents/agt_sep874xlbyzaw8';
+        return daemon.baseURL.replace(/\/$/, '') + suffix;
+    } catch (e) {
+        return '';
+    }
+}
+
 function exec(domain, action, payload) {
     return axios
-        .post(CFG.baseURL + '/' + domain + '/' + action, payload, {
+        .post(execBaseURL() + '/' + domain + '/' + action, payload, {
             headers: { Authorization: 'Bearer ' + execToken() },
             timeout: 15000
         })
         .then(function (resp) { return resp.data; });
 }
 
-function pollShow(runId, deadline) {
-    return exec('workflow', 'run', { action: 'show', runId: runId }).then(function (data) {
-        var run = (data && data.data && data.data.run) || {};
+// 注意：daemon 的 run show 动作当前返回 internal error（"invalid workflow response"），
+// run list / run cancel 正常。这里用 list 轮询状态，结果文件路径按工作流约定
+// 由载荷路径确定性推导（<载荷>.request.json → <载荷>.request.result.json）。
+function pollRun(runId, deadline) {
+    return exec('workflow', 'run', { action: 'list', planId: CFG.planId, limit: 20 }).then(function (data) {
+        var items = (data && data.data && data.data.items) || [];
+        var run = items.filter(function (r) { return r.id === runId; })[0] || {};
         var status = run.status;
         if (status === 'succeeded' || status === 'failed' || status === 'canceled') {
             return run;
@@ -69,7 +115,7 @@ function pollShow(runId, deadline) {
                 .then(function () { throw err; });
         }
         return new Promise(function (resolve) { setTimeout(resolve, 3000); }).then(function () {
-            return pollShow(runId, deadline);
+            return pollRun(runId, deadline);
         });
     });
 }
@@ -80,15 +126,17 @@ function pollShow(runId, deadline) {
  * @returns {Promise<object>} { progerssProblemList, messageList, patientInfo }
  */
 function runLoopQc(maysonBean) {
-    if (!CFG.baseURL || !execToken()) {
+    if (!execBaseURL() || !execToken()) {
         return Promise.reject(new Error('Loop exec API not configured (LOOP_EXEC_BASE_URL/TOKEN)'));
     }
+
+    var requestFile;
 
     return Promise.resolve()
         .then(function () { fs.mkdirSync(WORK_DIR, { recursive: true }); })
         .then(function () {
             var id = 'qc-' + Date.now() + '-' + crypto.randomBytes(4).toString('hex');
-            var requestFile = path.join(WORK_DIR, id + '.request.json');
+            requestFile = path.join(WORK_DIR, id + '.request.json');
             fs.writeFileSync(requestFile, JSON.stringify(maysonBean, null, 2));
 
             console.log('[LoopQC] Starting workflow run, payload=' + requestFile);
@@ -105,18 +153,25 @@ function runLoopQc(maysonBean) {
                 var runId = data && data.data && data.data.runId;
                 if (!runId) throw new Error('workflow run start returned no runId');
                 console.log('[LoopQC] Run started: ' + runId);
-                return pollShow(runId, Date.now() + CFG.timeoutMs);
+                return pollRun(runId, Date.now() + CFG.timeoutMs).then(function (run) {
+                    return { runId: runId, run: run };
+                });
             });
         })
-        .then(function (run) {
-            if (run.status !== 'succeeded') {
-                throw new Error('Loop workflow ended with status=' + run.status +
-                    (run.errorCode ? ' code=' + run.errorCode : ''));
+        .then(function (ctx) {
+            if (ctx.run.status !== 'succeeded') {
+                throw new Error('Loop workflow ended with status=' + ctx.run.status +
+                    (ctx.run.errorCode ? ' code=' + ctx.run.errorCode : ''));
             }
-            var resultFile = run.output && run.output.qc_result;
-            if (!resultFile) throw new Error('Run succeeded but no qc_result in output');
+            // daemon run show 异常，无法取 run.output.qc_result；
+            // 工作流约定结果文件与载荷同目录：<id>.request.json → <id>.request.result.json
+            var resultFile = requestFile.replace(/\.request\.json$/, '.request.result.json');
             console.log('[LoopQC] Run succeeded, result file=' + resultFile);
             var parsed = JSON.parse(fs.readFileSync(resultFile, 'utf8'));
+            // 结果文件可能是 {code,body} 信封，server.js 期望顶层即 body 三键
+            if (parsed && parsed.body && parsed.body.progerssProblemList) {
+                parsed = parsed.body;
+            }
             // 结果文件用后即删，避免临时目录堆积
             fs.unlink(resultFile, function () {});
             return parsed;
