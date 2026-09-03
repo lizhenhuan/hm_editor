@@ -35,40 +35,42 @@ var LOOP_RUN_DIR = path.join(os.homedir(), '.loop', 'run');
 // daemon 重启会同时轮换端口（daemon.json.baseURL）和 exec credential 目录
 // （exec-credential-<n>/token）。两者都动态发现，环境变量只作显式覆盖，
 // 避免 daemon 重启后代理指向失效端口/文件而静默回退本地规则。
-function discoverTokenFile() {
+// token 每次请求重读：daemon 会话重启会轮换 exec credential 文件内容，
+// 启动时缓存 token 会导致 run start 静默 401 回退本地规则。
+// badTokenFiles 记录刚被 401/403 拒绝的文件，自动换下一个候选；
+// 候选耗尽时清空记录（文件可能因轮换重新变为有效）。
+var badTokenFiles = {};
+var lastTokenFile = null;
+
+function tokenCandidates() {
+    var list = [];
+    if (process.env.LOOP_EXEC_TOKEN_FILE) list.push(process.env.LOOP_EXEC_TOKEN_FILE);
     try {
         var entries = fs.readdirSync(LOOP_RUN_DIR).filter(function (name) {
             return name.indexOf('exec-credential-') === 0;
         });
-        var best = null;
-        var bestMtime = 0;
-        entries.forEach(function (name) {
-            var file = path.join(LOOP_RUN_DIR, name, 'token');
-            try {
-                var mtime = fs.statSync(file).mtimeMs;
-                if (mtime > bestMtime) { bestMtime = mtime; best = file; }
-            } catch (e) {}
+        var files = entries.map(function (name) {
+            return path.join(LOOP_RUN_DIR, name, 'token');
+        }).filter(function (file) {
+            try { return fs.statSync(file).isFile(); } catch (e) { return false; }
+        }).sort(function (a, b) {
+            return fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs;
         });
-        return best;
-    } catch (e) {
-        return null;
-    }
+        list = list.concat(files);
+    } catch (e) {}
+    return list.filter(function (file) { return !badTokenFiles[file]; });
 }
 
-// token 每次请求重读：daemon 会话重启会轮换 exec credential 文件内容，
-// 启动时缓存 token 会导致 run start 静默 401 回退本地规则。
 function execToken() {
     if (process.env.LOOP_EXEC_TOKEN) return process.env.LOOP_EXEC_TOKEN;
-    var candidates = [];
-    if (process.env.LOOP_EXEC_TOKEN_FILE) candidates.push(process.env.LOOP_EXEC_TOKEN_FILE);
-    var discovered = discoverTokenFile();
-    if (discovered) candidates.push(discovered);
+    var candidates = tokenCandidates();
     for (var i = 0; i < candidates.length; i++) {
         try {
             var token = fs.readFileSync(candidates[i], 'utf8').trim();
-            if (token) return token;
+            if (token) { lastTokenFile = candidates[i]; return token; }
         } catch (e) {}
     }
+    lastTokenFile = null;
     return '';
 }
 
@@ -88,12 +90,27 @@ function execBaseURL() {
 }
 
 function exec(domain, action, payload) {
-    return axios
-        .post(execBaseURL() + '/' + domain + '/' + action, payload, {
-            headers: { Authorization: 'Bearer ' + execToken() },
-            timeout: 15000
-        })
-        .then(function (resp) { return resp.data; });
+    return attempt(0);
+
+    function attempt(n) {
+        return axios
+            .post(execBaseURL() + '/' + domain + '/' + action, payload, {
+                headers: { Authorization: 'Bearer ' + execToken() },
+                timeout: 15000
+            })
+            .then(function (resp) { return resp.data; })
+            .catch(function (err) {
+                // 401/403：token 失效或轮换竞态——标记当前 token 文件并换下一个候选重试
+                var status = err.response && err.response.status;
+                if ((status === 401 || status === 403) && n < 4) {
+                    if (lastTokenFile) badTokenFiles[lastTokenFile] = true;
+                    if (!tokenCandidates().length) badTokenFiles = {};
+                    return new Promise(function (resolve) { setTimeout(resolve, 500); })
+                        .then(function () { return attempt(n + 1); });
+                }
+                throw err;
+            });
+    }
 }
 
 // 注意：daemon 的 run show 动作当前返回 internal error（"invalid workflow response"），
