@@ -110,9 +110,13 @@ app.post('/cdss/api/outer/wagon/emr/problems', function(req, res) {
                 });
             })
             .catch(function(err) {
-                console.warn('[QC] Loop workflow failed (' + (err.code || 'error') + '): ' +
-                    err.message + ' — falling back to local rules');
-                respondLocalQc();
+                // 不再回退本地规则：失败必须显式暴露，避免"有结果但其实是本地规则"掩盖故障
+                console.error('[QC] Loop workflow failed (' + (err.code || 'error') + '): ' + err.message);
+                res.status(502).json({
+                    code: 502,
+                    message: 'Loop 质控工作流失败',
+                    error: { code: err.code || 'LOOP_QC_ERROR', message: err.message }
+                });
             });
         return;
     }
