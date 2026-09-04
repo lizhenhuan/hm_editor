@@ -74,18 +74,19 @@ function execToken() {
     return '';
 }
 
-// exec API 基址：优先环境变量；否则从 daemon.json 读当前端口拼出完整 URL。
-// env 里只写后缀（servers/<srv>/agents/<agt>）也能自动拼上当前 daemon 端口。
+// exec API 基址：优先 daemon.json 的当前端口（daemon/应用重启会换端口，这是唯一可靠来源）；
+// 环境变量仅当 daemon.json 不可读时回退。注意 agent 运行时会向子进程注入带旧端口的
+// LOOP_EXEC_BASE_URL，env 优先会把自愈短路（2026-09-04 故障根因），故必须 daemon.json 优先。
 function execBaseURL() {
-    if (process.env.LOOP_EXEC_BASE_URL && /^http/.test(process.env.LOOP_EXEC_BASE_URL)) {
-        return process.env.LOOP_EXEC_BASE_URL;
-    }
     try {
         var daemon = JSON.parse(fs.readFileSync(path.join(LOOP_RUN_DIR, 'daemon.json'), 'utf8'));
-        var suffix = process.env.LOOP_EXEC_BASE_URL || '/api/internal/exec/servers/chn_3HTXbd2za5cK/agents/agt_sep874xlbyzaw8';
+        var suffix = '/api/internal/exec/servers/chn_3HTXbd2za5cK/agents/agt_sep874xlbyzaw8';
+        if (process.env.LOOP_EXEC_BASE_URL && !/^http/.test(process.env.LOOP_EXEC_BASE_URL)) {
+            suffix = process.env.LOOP_EXEC_BASE_URL;
+        }
         return daemon.baseURL.replace(/\/$/, '') + suffix;
     } catch (e) {
-        return '';
+        return /^http/.test(process.env.LOOP_EXEC_BASE_URL || '') ? process.env.LOOP_EXEC_BASE_URL : '';
     }
 }
 
