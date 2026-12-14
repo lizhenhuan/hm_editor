@@ -639,11 +639,11 @@ $(document).ready(function () {
     // 根据URL参数判断AI服务器地址
     const serverParam = urlParams.get('aiServer');
     if (serverParam === 'http://172.16.8.150' || window.location.host == '127.0.0.1:3071') {
-        window.aiServer = 'http://127.0.0.1:3072';
+        window.aiServer = 'http://127.0.0.1:3073';
     } else {
-        window.aiServer = 'http://127.0.0.1:3072';
+        window.aiServer = 'http://127.0.0.1:3073';
     }
-    window.aiServer = 'http://127.0.0.1:3072';
+    window.aiServer = 'http://127.0.0.1:3073';
     console.log('AI Server:', window.aiServer);
 
     // 绑定按钮事件

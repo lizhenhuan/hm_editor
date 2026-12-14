@@ -1,6 +1,8 @@
 # hmEditor 本地电子病历系统 — 搭建说明
 
-本文档记录了基于惠每 HmEditor 搭建本地电子病历系统的全部修改内容，包括病历持久化后端、质控代理服务和前端集成。
+本文档记录基于惠每 HmEditor 搭建本地电子病历系统的全部内容：病历持久化后端、Loop 事中质控集成和前端集成。面向要在自己机器上跑起整套系统的同事。
+
+> 2026-12-13 重要更新：质控链路改为 **emr-server 内嵌 Loop 质控引擎**，直连本机 Loop 桌面应用 daemon；原独立 Node 服务 qc-proxy（3072 端口）**已退役**，不再需要启动。
 
 ---
 
@@ -9,67 +11,54 @@
 - [系统架构](#系统架构)
 - [服务清单](#服务清单)
 - [一、病历持久化后端（emr-server）](#一病历持久化后端emr-server)
-  - [技术栈](#技术栈)
-  - [数据库](#数据库)
-  - [API 接口](#api-接口)
-  - [项目结构](#项目结构)
-  - [启动方式](#启动方式)
-- [二、质控代理服务（qc-proxy）](#二质控代理服务qc-proxy)
-  - [工作原理](#工作原理)
-  - [质控规则](#质控规则)
-  - [API 接口](#api-接口-1)
-  - [启动方式](#启动方式-1)
+- [二、Loop 事中质控集成](#二loop-事中质控集成)
 - [三、前端集成（emr-backend.js）](#三前端集成emr-backendjs)
-  - [功能说明](#功能说明)
-  - [界面变化](#界面变化)
-  - [文件修改](#文件修改)
-- [四、完整启动流程](#四完整启动流程)
-- [五、数据库表结构](#五数据库表结构)
-- [六、数据格式说明](#六数据格式说明)
+- [四、本地完整启动流程](#四本地完整启动流程)
+- [五、常见问题排查](#五常见问题排查)
+- [六、数据库表结构](#六数据库表结构)
+- [七、数据格式说明](#七数据格式说明)
 
 ---
 
 ## 系统架构
 
 ```
-┌─────────────────────────────────────────────────────────┐
-│                    浏览器 (localhost:3071)                 │
-│                                                         │
-│  ┌──────────────┐  ┌──────────────────────────────────┐ │
-│  │  左侧文档树   │  │  hmEditor 编辑器 (CKEditor4)      │ │
-│  │  + 已保存列表 │  │                                  │ │
-│  │              │  │  ┌──────────────────────────┐    │ │
-│  └──────┬───────┘  │  │ 工具栏按钮区域            │    │ │
-│         │          │  │ 💾保存病历 | 已保存列表    │    │ │
-│         │          │  │ 制作模板 | 销毁编辑器      │    │ │
-│         │          │  └──────────────────────────┘    │ │
-│         │          │                                  │ │
-│         │          │  ┌──────────────────────────┐    │ │
-│         │          │  │ 右下角浮动保存按钮 💾     │    │ │
-│         │          │  └──────────────────────────┘    │ │
-│         │          └──────────────────────────────────┘ │
-│         │                       │                       │
-└─────────┼───────────────────────┼───────────────────────┘
-          │                       │
-          ▼                       ▼
-   ┌─────────────┐      ┌──────────────────┐
-   │  EMR Server  │      │   QC Proxy       │
-   │  (port 3073) │      │   (port 3072)    │
-   │  Spring Boot │      │   Node.js/Express│
-   │              │      │                  │
-   │  病历CRUD     │      │  本地质控规则引擎  │
-   │  JPA + MySQL │      │  替代云端AI质检    │
-   └──────┬───────┘      └──────────────────┘
-          │
-          ▼
-   ┌─────────────┐
-   │  MySQL 8.0   │
-   │  (port 3306) │
-   │              │
-   │  hm_emr DB   │
-   │  emr_document│
-   └─────────────┘
+┌─────────────────────────────────────────────────────────────┐
+│                 浏览器 (http://127.0.0.1:3071)                │
+│                                                             │
+│  左侧文档树 + 已保存列表 │ hmEditor 编辑器 (CKEditor4)        │
+│  💾保存病历 / 质控按钮 / AI 修正建议                          │
+└──────────────┬──────────────────────────┬───────────────────┘
+               │ 病历 CRUD                 │ 质控 / AI 建议（aiServer=3073）
+               ▼                          ▼
+        ┌─────────────────────────────────────┐
+        │      EMR Server (port 3073)          │
+        │      Java 8 / Spring Boot 2.7.18     │
+        │                                      │
+        │  /api/emr/*        病历 CRUD (JPA)   │──── MySQL 8.0 (3306, hm_emr)
+        │  /cdss/.../problems  质控入口        │
+        │  /aigc/...           AI 修正建议     │──── LLM API (AIGC_LLM_*)
+        │                                      │
+        │  LoopQcEngine（质控引擎，内嵌）       │
+        └──────────────┬───────────────────────┘
+                       │ 本机 HTTP（exec 通道，端口动态发现）
+                       ▼
+        ┌─────────────────────────────────────┐
+        │  Loop 桌面应用 daemon（~/.loop/run）  │
+        │  daemon.json → baseURL               │
+        │  exec-credential-* → agent JWT       │
+        └──────────────┬───────────────────────┘
+                       │ Loop 工作流（云端）
+                       ▼
+        ┌─────────────────────────────────────┐
+        │  #emr-qc 频道 ← 派发含三阶段质控指令   │
+        │  的消息并 @质控 Agent                 │
+        │  质控 Agent（同机会话）执行三阶段 →    │
+        │  写结果文件 → 引擎读文件返回前端       │
+        └─────────────────────────────────────┘
 ```
+
+**质控时序**：前端点质控 → `POST /cdss/api/outer/wagon/emr/problems`（3073）→ 引擎写载荷文件 → 启动 Loop 工作流 run（约 3-5s 完成派发，run 即 succeeded）→ 质控 Agent 在 #emr-qc 被唤醒执行三阶段质控（约 1-2 分钟）→ 写结果文件 → 引擎轮询读到结果 → HTTP 200 返回问题列表 → 编辑器标红定位。
 
 ---
 
@@ -77,10 +66,11 @@
 
 | 服务 | 端口 | 技术栈 | 说明 |
 |------|------|--------|------|
-| hmEditor | 3071 | Node.js / Express | 惠每电子病历编辑器前端（原有） |
-| QC Proxy | 3072 | Node.js / Express | 本地质控代理，替代惠每云端 AI 质控 API |
-| EMR Server | 3073 | Java / Spring Boot 2.7.18 | 病历持久化后端，提供保存/读取/删除 API |
-| MySQL | 3306 | MySQL 8.0 | 数据库，存储电子病历内容 |
+| hmEditor | 3071 | Node.js / Express | 惠每电子病历编辑器前端 |
+| EMR Server | 3073 | Java / Spring Boot | 病历 CRUD + 质控入口 + AI 建议（一体化） |
+| MySQL | 3306 | MySQL 8.0 | 数据库 `hm_emr`，存电子病历内容 |
+| Loop 桌面应用 | 动态 | Electron（官方安装包） | 质控链路依赖；daemon 端口写在 `~/.loop/run/daemon.json`，引擎自动跟随 |
+| ~~qc-proxy~~ | ~~3072~~ | Node.js | **已退役**（2026-12-13），质控已并入 emr-server，无需启动 |
 
 ---
 
@@ -89,225 +79,92 @@
 ### 技术栈
 
 - **Java 8** + **Spring Boot 2.7.18**
-- **Spring Data JPA**（ORM）
-- **MySQL Connector/J 8.0.33**（JDBC 驱动）
-- **Jackson**（JSON 序列化/反序列化）
+- **Spring Data JPA**（ORM）、**MySQL Connector/J 8.0.33**、**Jackson**
 
 ### 数据库
 
-- 数据库名：`hm_emr`
-- 表名：`emr_document`（JPA 自动建表，`ddl-auto: update`）
-- 连接信息：`jdbc:mysql://127.0.0.1:3306/hm_emr`
-- 用户名：`root`，密码：`root@2024`
+- 数据库 `hm_emr`，表 `emr_document`（JPA `ddl-auto: update` 自动建表）
+- 连接 `jdbc:mysql://127.0.0.1:3306/hm_emr`，用户 `root`，密码 `root@2024`（见 `application.yml`）
 
 ### API 接口
 
-#### 1. 保存病历
-
-```
-POST /api/emr/save
-Content-Type: application/json
-```
-
-**请求体（多文档格式）：**
-
-```json
-{
-  "documents": [
-    {
-      "code": "DOC_001",
-      "docTplName": "入院记录",
-      "docContent": "<body>...原始模板HTML...</body>",
-      "html": "<body>...当前编辑器HTML...</body>",
-      "text": "...纯文本...",
-      "data": [
-        { "keyCode": "DE04.01.119.00", "keyValue": "腹痛3天" }
-      ]
-    }
-  ],
-  "serialNumber": "S001",
-  "patientName": "张三"
-}
-```
-
-**响应：**
-
-```json
-{
-  "code": 200,
-  "message": "保存成功",
-  "documents": [
-    {
-      "docCode": "DOC_001",
-      "docName": "入院记录",
-      "updatedAt": "2026-08-09T12:00:00.000+08:00"
-    }
-  ]
-}
-```
-
-#### 2. 读取病历
-
-```
-GET /api/emr/{docCode}
-```
-
-**响应（兼容 hmEditor `setDocContent()` 格式）：**
-
-```json
-{
-  "code": 200,
-  "body": [
-    {
-      "code": "DOC_001",
-      "docTplName": "入院记录",
-      "docContent": "<body>...当前编辑器HTML...</body>",
-      "data": [
-        { "keyCode": "DE04.01.119.00", "keyValue": "腹痛3天" }
-      ],
-      "updatedAt": "2026-08-09T12:00:00.000+08:00"
-    }
-  ]
-}
-```
-
-> `docContent` 优先返回 `docHtml`（编辑器当前内容），若为空则回退到 `docContent`（原始模板）。
-
-#### 3. 病历列表
-
-```
-GET /api/emr/list?serialNumber=S001
-```
-
-**响应：**
-
-```json
-{
-  "code": 200,
-  "body": [
-    {
-      "docCode": "DOC_001",
-      "docName": "入院记录",
-      "patientName": "张三",
-      "serialNumber": "S001",
-      "updatedAt": "2026-08-09T12:00:00.000+08:00",
-      "createdAt": "2026-08-08T10:00:00.000+08:00"
-    }
-  ]
-}
-```
-
-#### 4. 删除病历
-
-```
-DELETE /api/emr/{docCode}
-```
-
-#### 5. 健康检查
-
-```
-GET /api/emr/health
-```
+| 路径 | 方法 | 控制器 | 说明 |
+|------|------|--------|------|
+| `/api/emr/save` | POST | EmrController | 保存病历（多文档格式） |
+| `/api/emr/{docCode}` | GET/DELETE | EmrController | 读取 / 删除病历 |
+| `/api/emr/list?serialNumber=S001` | GET | EmrController | 病历列表 |
+| `/api/emr/health` | GET | EmrController | 健康检查 |
+| `/cdss/api/outer/wagon/emr/problems` | POST | QcController | **质控问题检测（核心接口，走 Loop）** |
+| `/cdss/api/outer/mc/reminder/completed` | POST | QcController | 忽略警告（存根） |
+| `/aigc/recommend/cdss_stream_chat` | POST | AigcController | AI 修正建议（LLM） |
+| `/aigc/recommend/cdss_agent_chat` | POST | AigcController | Agent 对话（存根） |
+| `/aigc/recommend/cdss_stream_chat_v2` | POST | AigcController | SSE 流式（存根） |
+| `/hm_static/jssdk/jssdk_cdss_4.0.js` | GET | AigcController | CDSS SDK 脚本（存根） |
 
 ### 项目结构
 
 ```
 emr-server/
-├── pom.xml                          # Maven 配置（Spring Boot 2.7.18, Java 8）
+├── pom.xml
+├── start-with-loop.sh               # 推荐启动脚本（加载 ../.env 后 mvn spring-boot:run）
 └── src/main/
     ├── java/com/hm/emr/
-    │   ├── EmrApplication.java       # Spring Boot 启动类
-    │   ├── config/
-    │   │   └── WebConfig.java        # CORS 配置（允许跨域）
-    │   ├── controller/
-    │   │   └── EmrController.java    # REST API 控制器
-    │   ├── service/
-    │   │   └── EmrService.java       # 业务逻辑（保存/读取/删除）
-    │   ├── repository/
-    │   │   └── EmrDocumentRepository.java  # JPA Repository
-    │   ├── entity/
-    │   │   └── EmrDocument.java      # JPA 实体类
-    │   └── dto/
-    │       ├── SaveDocRequest.java   # 保存请求 DTO（支持单/多文档）
-    │       └── DocResponse.java      # 响应 DTO（兼容 setDocContent）
-    └── resources/
-        └── application.yml           # 配置文件（端口、数据库连接）
+    │   ├── EmrApplication.java
+    │   ├── config/WebConfig.java     # CORS
+    │   ├── controller/EmrController.java
+    │   ├── service/EmrService.java
+    │   ├── repository/EmrDocumentRepository.java
+    │   ├── entity/EmrDocument.java
+    │   ├── dto/{SaveDocRequest,DocResponse}.java
+    │   └── qc/                       # ★ Loop 质控集成（2026-12 新增）
+    │       ├── QcController.java     # 质控入口（/cdss/...）
+    │       ├── LoopQcEngine.java     # 质控引擎（exec 通道 + 结果文件等待）
+    │       └── AigcController.java   # AI 修正建议（LLM 通道）
+    └── resources/application.yml     # 端口 3073、数据库连接
 ```
 
-### 启动方式
-
-```bash
-cd /Users/zhenhuan.li/workspace/hm_editor/emr-server
-mvn spring-boot:run
-```
-
-或编译后运行 jar：
-
-```bash
-cd /Users/zhenhuan.li/workspace/hm_editor/emr-server
-mvn clean package -DskipTests
-java -jar target/emr-server-1.0.0.jar
-```
+病历 CRUD 的请求/响应格式与之前一致（见 [七、数据格式说明](#七数据格式说明)）。
 
 ---
 
-## 二、质控代理服务（qc-proxy）
+## 二、Loop 事中质控集成
 
 ### 工作原理
 
-惠每 HmEditor 原本调用 `huimei.com` 云端 API 进行病历质控（QC）。本服务将 QC 请求拦截到本地，使用基于规则的引擎进行病历质量检查，无需云端 AI 令牌，也无需联网。
+惠每 HmEditor 原本质控走 `huimei.com` 云端 API。现由 emr-server 内嵌的 `LoopQcEngine` 接管：质控载荷派发给 Loop 工作流，由 Loop 平台上的质控 Agent（多阶段 LLM 质控）执行，结果按前端契约返回。
 
-```
-hmEditor 质控请求 → qc-proxy (localhost:3072) → 本地规则引擎 → 返回问题列表
-```
+引擎单次质控流程（`LoopQcEngine.runQc`）：
 
-### 质控规则
+1. **可用性检查**：读本机 `~/.loop/run/daemon.json` 取 baseURL；在 `~/.loop/run/exec-credential-*/token` 里找 `agent_id` 等于质控 worker 的 JWT（按 mtime 取最新，多 Agent 并存不会拿错）。
+2. **落盘载荷**：写 `${TMPDIR}/loop-qc/qc-<时间戳>-<随机>.request.json`。
+3. **启动工作流**：`POST {baseURL}/api/internal/exec/servers/{server}/agents/{agent}/workflow/run`（action=start）。工作流为 **v5 纯消息派发**形态：只负责把含三阶段质控指令的消息发到质控频道并 @质控 Agent，run 即告完成（completion: sent）——这是平台升级后验证可靠的形态。
+4. **派发确认**：轮询 run 状态（3s 一次，上限 30s），非 `succeeded` 即失败。
+5. **等待结果**：轮询同名 `.request.result.json` 文件（2s 一次），由被唤醒的质控 Agent 写出；读到即删除，返回 `{body: {progerssProblemList, messageList, patientInfo}}`。
 
-基于中国卫生行业标准 **WS363/WS364** 数据元代码（`DE##.##.###.##`）实现以下检查：
+**失败语义（明确约定：不做本地规则回退）**——Loop 桌面未运行 / 凭证缺失 / 派发失败 / 结果超时，一律显式抛错，前端收到 **502**。
 
-| 规则 | DE Code | 说明 |
-|------|---------|------|
-| 主诉缺失检查 | `DE04.01.119.00` | 主诉内容为空时触发警告 |
-| 主诉格式检查 | `DE04.01.119.00` | 主诉应包含症状+持续时间 |
-| 现病史缺失检查 | `DE02.10.071.00` | 现病史内容为空时触发警告 |
-| 既往史缺失检查 | `DE02.10.099.00` | 既往史内容为空时触发警告 |
-| 过敏史缺失检查 | `DE99.09.000.80` | 过敏史未填写时触发警告 |
-| 体温异常检查 | `DE04.10.186.00` | 体温不在 35-42°C 范围 |
-| 血压异常检查 | `DE04.10.174.00` | 收缩压/舒张压不在正常范围 |
-| 初步诊断缺失 | `DE05.01.025.00` | 初步诊断未填写 |
-| 医师签名缺失 | `DE02.01.039.00.178` | 医师签名栏为空 |
+### 自愈机制
 
-> 质控结果中的 `progerssProblemList`（注意：此拼写与 hmEditor 源码保持一致）中的 `emrAttributeCode` 与编辑器 DOM 中的 `data-hm-code` 属性匹配，实现精确定位高亮。
+- Loop 桌面应用重启会换 daemon 端口：引擎每次调用都重读 `daemon.json`，自动跟随。
+- exec 凭证轮换导致 401/403：自动拉黑当前 token 文件换下一候选重试（≤5 次）。
+- run 轮询瞬时失败（网络抖动）：不放弃，重试至 deadline。
 
-### API 接口
+### 环境变量（均可选，默认值即当前演示配置）
 
-| 路径 | 方法 | 说明 |
-|------|------|------|
-| `/cdss/api/outer/wagon/emr/problems` | POST | 质控问题检测（核心接口） |
-| `/aigc/recommend/cdss_stream_chat` | POST | AI 修正建议（LLM 轮询） |
-| `/cdss/api/outer/mc/reminder/completed` | POST | 忽略警告（存根） |
-| `/hm_static/jssdk/jssdk_cdss_4.0.js` | GET | CDSS SDK 脚本（存根） |
-| `/aigc/recommend/cdss_agent_chat` | POST | Agent 对话（存根） |
-| `/aigc/recommend/cdss_stream_chat_v2` | POST | SSE 流式（存根） |
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| `LOOP_QC_PLAN_ID` | `pln_gnu1quisjrvezz` | 工作流计划 |
+| `LOOP_QC_PLAN_VERSION_ID` | `plv_2vm4sd3js83g1s` | 计划版本（v5 纯消息派发，2026-12-10 发布） |
+| `LOOP_QC_CHANNEL_ID` | `chn_phhts3g2287y8u` | 质控执行频道（#emr-qc） |
+| `LOOP_QC_WORKER` | `agt_sep874xlbyzaw8` | 质控 worker Agent（cc_1） |
+| `LOOP_QC_EXEC_SERVER` | `chn_3HTXbd2za5cK` | exec API 的 server 段 |
+| `LOOP_QC_EXEC_AGENT` | `agt_sep874xlbyzaw8` | exec API 的 agent 段（换 Agent 时与 WORKER 一起改） |
+| `LOOP_QC_TIMEOUT_MS` | `300000` | 结果文件等待超时（ms）；当前 `.env` 设为 600000 |
+| `AIGC_LLM_BASE_URL` | `https://apr.wirely.cn` | AI 修正建议的 LLM 地址 |
+| `AIGC_LLM_API_KEY` | （空） | LLM API Key（用 AI 修正建议功能必填） |
+| `AIGC_LLM_MODEL` | `zhipu/glm-5.2` | LLM 模型名 |
 
-### 启动方式
-
-```bash
-cd /Users/zhenhuan.li/workspace/hm_editor/qc-proxy
-npm install   # 首次运行
-node server.js
-```
-
-### 配置说明
-
-环境变量（可选）：
-
-| 变量名 | 默认值 | 说明 |
-|--------|--------|------|
-| `QC_PROXY_PORT` | 3072 | 服务端口 |
-| `ANTHROPIC_BASE_URL` | `https://apr.wirely.cn` | LLM API 地址 |
-| `ANTHROPIC_API_KEY` | — | LLM API Key |
-| `ANTHROPIC_MODEL` | `zhipu/glm-5.2` | LLM 模型名 |
+> 旧变量 `LOOP_CONFIG_DIR` / `LOOP_ACTIONS_URL` / `LOOP_TOKEN` / `LOOP_RUNTIME_*` / `LOOP_RUNNER_*` 均已退役，不再读取。
 
 ---
 
@@ -315,109 +172,103 @@ node server.js
 
 ### 功能说明
 
-在 hmEditor Demo 页面中集成了以下功能：
-
-1. **保存病历**：点击后将编辑器内容保存到 MySQL 数据库
-2. **已保存列表**：左侧面板显示所有已保存的病历，可点击加载或删除
-3. **自动检测已保存版本**：点击文档树节点时，若后端有已保存版本，弹窗询问是否加载
-4. **浮动保存按钮**：页面右下角始终显示的快捷保存按钮
+1. **保存病历**：编辑器内容保存到 MySQL
+2. **已保存列表**：左侧面板查看/加载/删除已保存病历
+3. **自动检测已保存版本**：打开文档时若有已保存版本，弹窗询问是否加载
+4. **浮动保存按钮**：页面右下角快捷保存
+5. **质控按钮**：AI 质控提醒走 `aiServer`（= 3073 emr-server）
 
 ### 界面变化
 
-#### 新增按钮
-
-| 按钮位置 | 按钮文字 | 样式 | 功能 |
-|----------|----------|------|------|
-| 工具栏右侧区域 | 💾 保存病历 | 绿色背景，粗体 | 保存当前文档到数据库 |
-| 工具栏右侧区域 | 已保存列表 | 绿色背景 | 展开/收起左侧已保存病历列表 |
-| 页面右下角（浮动） | 💾 | 绿色圆形 56×56px | 快捷保存（始终可见） |
-
-#### 左侧面板
-
-新增「已保存病历」面板，位于左侧文档树底部，展示：
-- 文档名称
-- 最后更新时间
-- 点击加载该文档
-- 「删除」按钮移除已保存记录
-
-#### 文档加载流程
-
-```
-点击文档树节点
-    ↓
-检查后端是否有已保存版本 (GET /api/emr/{docCode})
-    ↓
-    ├─ 有已保存版本 → 弹窗：「是否加载已保存的内容？」
-    │   ├─ 确定 → 加载已保存内容
-    │   └─ 取消 → 加载原始模板
-    └─ 无已保存版本 → 直接加载原始模板
-```
+| 位置 | 按钮/面板 | 功能 |
+|------|-----------|------|
+| 工具栏右侧 | 💾 保存病历 / 已保存列表 | 保存 / 展开已保存列表 |
+| 页面右下角（浮动） | 💾 | 快捷保存 |
+| 左侧文档树底部 | 已保存病历面板 | 点击加载、删除 |
 
 ### 文件修改
 
 | 文件 | 修改类型 | 说明 |
 |------|----------|------|
-| `hmEditor/demo/js/emr-backend.js` | **新增** | 前端集成脚本（保存/加载/删除/浮动按钮） |
-| `hmEditor/demo/index.html` | **修改** | 添加 `<script src="./js/emr-backend.js?v=2"></script>` |
+| `hmEditor/demo/js/emr-backend.js` | 新增 | 前端集成脚本 |
+| `hmEditor/demo/index.html` | 修改 | 引入 emr-backend.js |
+| `hmEditor/demo/js/tab-demo.js` | 修改 | `aiServer` 指向 `http://127.0.0.1:3073`（原 3072 qc-proxy，已退役） |
 
 ---
 
-## 四、完整启动流程
+## 四、本地完整启动流程
 
 ### 前置条件
 
-- Node.js >= 12
-- Java 8 (JDK)
-- Maven
+- Node.js >= 12、Java 8 (JDK)、Maven
 - MySQL 8.0 运行在 `127.0.0.1:3306`
+- **（仅质控功能需要）** 本机安装并登录 [Loop 桌面应用](https://loop.pingcap.cn/)（服务器选 `loop.pingcap.cn`），保持运行；质控 worker Agent 会话需跑在本机
 
-### 1. 创建数据库
+> 不配 Loop 也能跑编辑器 + 保存/加载功能，仅质控按钮会返回 502。
 
-```sql
-CREATE DATABASE IF NOT EXISTS hm_emr DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+### 1. 拉代码、建库
+
+```bash
+git clone <本仓库> && cd hm_editor
+git checkout feature/loop-qc
+
+mysql -uroot -p -e "CREATE DATABASE IF NOT EXISTS hm_emr DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
 ```
 
-### 2. 启动 MySQL
+### 2. 启动 Loop 桌面应用（质控前置）
 
-确保 MySQL 在 `127.0.0.1:3306` 运行，用户 `root`，密码 `root@2024`。
+安装 Loop 桌面应用并登录 `loop.pingcap.cn`，确认本机存在 `~/.loop/run/daemon.json`。
+
+默认配置指向共享演示环境的质控 Agent（cc_1），它只在演示机上运行。**同事要在自己机器跑通质控**，需要一个跑在本机 Loop 桌面里的质控 Agent（加入 #emr-qc 频道），并在 `.env` 中覆盖：
+
+```bash
+# 仓库根目录 .env（gitignored，可选）
+LOOP_QC_WORKER="agt_xxxxxxxxxxxx"       # 你的质控 Agent ID
+LOOP_QC_EXEC_AGENT="agt_xxxxxxxxxxxx"   # 同上
+```
 
 ### 3. 启动 EMR Server（端口 3073）
 
 ```bash
-cd /Users/zhenhuan.li/workspace/hm_editor/emr-server
-mvn spring-boot:run
+cd emr-server
+./start-with-loop.sh        # 加载 ../.env 后 mvn spring-boot:run
+# 或直接：mvn spring-boot:run
 ```
 
-等待看到 `Started EmrApplication` 日志，确认端口 3073 监听。
+看到 `Started EmrApplication` 且端口 3073 监听即就绪。
 
-### 4. 启动 QC Proxy（端口 3072）
-
-```bash
-cd /Users/zhenhuan.li/workspace/hm_editor/qc-proxy
-npm install   # 仅首次
-node server.js
-```
-
-### 5. 启动 hmEditor（端口 3071）
+### 4. 启动 hmEditor 前端（端口 3071）
 
 ```bash
-cd /Users/zhenhuan.li/workspace/hm_editor/hmEditor
+cd hmEditor
 npm install   # 仅首次
 node index.js
 ```
 
-### 6. 访问
+### 5. 访问与验证
 
-打开浏览器访问：**http://127.0.0.1:3071/hmEditor/demo/index.html**
+浏览器打开 **http://127.0.0.1:3071/hmEditor/demo/index.html**
 
-- 从左侧文档树点击文档打开编辑
-- 编辑内容后点击 **💾 保存病历** 或右下角浮动按钮保存
-- 点击 **已保存列表** 查看/加载/删除已保存的病历
-- 刷新页面后，点击同一文档会提示是否加载已保存版本
+- 文档树点开文档 → 编辑 → 💾 保存 → 刷新后重开提示加载已保存版本 ✓
+- 点质控按钮 → 确认 → 等待约 1-2 分钟 → 问题项标红（缺医师签名/记录时间/体重/指脉氧等为预期检出项）✓
+- AI 修正建议需在 `.env` 配 `AIGC_LLM_API_KEY`
 
 ---
 
-## 五、数据库表结构
+## 五、常见问题排查
+
+| 现象 | 原因 | 处理 |
+|------|------|------|
+| 质控 502：`读不到 daemon.json` | Loop 桌面应用未运行/未登录 | 启动并登录 Loop 桌面应用，确认 `~/.loop/run/daemon.json` 存在 |
+| 质控 502：`读不到 token` / 全部候选被拒 | 本机没有该 Agent 的 exec 凭证（Agent 会话不在本机跑） | 确认质控 Agent 会话在本机 Loop 桌面运行；核对 `LOOP_QC_WORKER` 与 Agent ID 一致 |
+| 质控 502：`质控派发失败（run 状态=failed）` | 工作流派发失败（计划版本失效、频道/成员变更等） | 核对 `LOOP_QC_PLAN_ID`/`LOOP_QC_PLAN_VERSION_ID`；在 Loop Web 查看该 run 的失败原因 |
+| 质控 502：`未在超时内写出结果文件` | 质控 Agent 未被唤醒或执行超时 | 到 #emr-qc 看 Agent 是否接单；必要时手动 @Agent 触发；或调大 `LOOP_QC_TIMEOUT_MS` |
+| Loop 桌面重启后质控失效 | daemon 端口/凭证轮换 | 引擎会自动跟随；若仍失败，重启 emr-server |
+| 保存失败 | MySQL 未启动/密码不符 | 检查 3306 与 `application.yml` |
+
+---
+
+## 六、数据库表结构
 
 ### `emr_document` 表
 
@@ -432,14 +283,13 @@ node index.js
 | `doc_data` | JSON | — | 结构化数据元素数组 |
 | `serial_number` | VARCHAR(100) | — | 病历流水号 |
 | `patient_name` | VARCHAR(100) | — | 患者姓名 |
-| `created_at` | TIMESTAMP | — | 创建时间（自动） |
-| `updated_at` | TIMESTAMP | — | 更新时间（自动） |
+| `created_at` / `updated_at` | TIMESTAMP | — | 自动维护 |
 
 > 表由 JPA `ddl-auto: update` 自动创建，无需手动建表。
 
 ---
 
-## 六、数据格式说明
+## 七、数据格式说明
 
 ### hmEditor SDK 接口与后端数据映射
 
@@ -448,9 +298,32 @@ node index.js
 | `getDocContent('')` → | 保存 | `POST /api/emr/save` | 返回 `[{code, html, text, data}]`，映射为 documents 数组 |
 | → `setDocContent([{code, docTplName, docContent, data}])` | 加载 | `GET /api/emr/{docCode}` | 后端返回兼容格式，直接传入编辑器 |
 
-### 数据元素 (Data Elements)
+### 质控结果契约
 
-使用 WS363/WS364 国家卫生标准数据元代码：
+`POST /cdss/api/outer/wagon/emr/problems` 成功响应（由质控 Agent 结果文件转换）：
+
+```json
+{
+  "progerssProblemList": [
+    {
+      "emrProgressNumber": "demo-pg-001",
+      "problemList": [
+        {
+          "emrAttributeCode": "DE02.01.039.00.178",
+          "problemDescription": "医师签名缺失",
+          "problemType": 2
+        }
+      ]
+    }
+  ],
+  "messageList": [],
+  "patientInfo": {}
+}
+```
+
+> `progerssProblemList` 拼写与 hmEditor 源码保持一致（历史遗留，勿改）。`emrAttributeCode` 与编辑器 DOM 的 `data-hm-code` 属性匹配，实现标红定位。
+
+### 数据元素（WS363/WS364 卫生标准 DE 代码）
 
 ```json
 [
@@ -460,47 +333,11 @@ node index.js
 ]
 ```
 
-常用 DE 代码：
-
-| DE Code | 含义 |
-|---------|------|
-| `DE04.01.119.00` | 主诉 |
-| `DE02.10.071.00` | 现病史 |
-| `DE02.10.099.00` | 既往史 |
-| `DE99.09.000.80` | 过敏史 |
-| `DE04.10.186.00` | 体温 |
-| `DE04.10.118.00` | 脉搏 |
-| `DE04.10.081.00` | 呼吸频率 |
-| `DE04.10.174.00` | 收缩压 |
-| `DE04.10.176.00` | 舒张压 |
-| `DE05.01.025.00` | 初步诊断 |
-| `DE02.01.039.00.178` | 医师签名 |
-
----
-
-## 文件清单
-
-### 新增文件
-
-| 路径 | 说明 |
-|------|------|
-| `emr-server/pom.xml` | Maven 项目配置 |
-| `emr-server/src/main/resources/application.yml` | Spring Boot 配置 |
-| `emr-server/src/main/java/com/hm/emr/EmrApplication.java` | 启动类 |
-| `emr-server/src/main/java/com/hm/emr/config/WebConfig.java` | CORS 跨域配置 |
-| `emr-server/src/main/java/com/hm/emr/entity/EmrDocument.java` | JPA 实体 |
-| `emr-server/src/main/java/com/hm/emr/repository/EmrDocumentRepository.java` | JPA Repository |
-| `emr-server/src/main/java/com/hm/emr/dto/SaveDocRequest.java` | 保存请求 DTO |
-| `emr-server/src/main/java/com/hm/emr/dto/DocResponse.java` | 响应 DTO |
-| `emr-server/src/main/java/com/hm/emr/service/EmrService.java` | 业务逻辑层 |
-| `emr-server/src/main/java/com/hm/emr/controller/EmrController.java` | REST 控制器 |
-| `qc-proxy/package.json` | QC 代理项目配置 |
-| `qc-proxy/server.js` | QC 代理服务入口 |
-| `qc-proxy/qc-rules.js` | 质控规则引擎 |
-| `hmEditor/demo/js/emr-backend.js` | 前端集成脚本 |
-
-### 修改文件
-
-| 路径 | 修改内容 |
-|------|----------|
-| `hmEditor/demo/index.html` | 添加 `emr-backend.js` 脚本引用 |
+| DE Code | 含义 | DE Code | 含义 |
+|---------|------|---------|------|
+| `DE04.01.119.00` | 主诉 | `DE04.10.081.00` | 呼吸频率 |
+| `DE02.10.071.00` | 现病史 | `DE04.10.174.00` | 收缩压 |
+| `DE02.10.099.00` | 既往史 | `DE04.10.176.00` | 舒张压 |
+| `DE99.09.000.80` | 过敏史 | `DE05.01.025.00` | 初步诊断 |
+| `DE04.10.186.00` | 体温 | `DE02.01.039.00.178` | 医师签名 |
+| `DE04.10.118.00` | 脉搏 | | |
